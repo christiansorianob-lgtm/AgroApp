@@ -20,6 +20,19 @@ const COLOR_FINALIDAD: Record<Finalidad, string> = {
 
 const ESTADO_LOTE: Record<string, string> = { ACTIVO: "Activo", EN_RENOVACION: "En renovación", INACTIVO: "Inactivo" }
 
+/** Colores de los cultivos sembrados; la palma siempre va en verde. */
+const COLORES_CULTIVO = ["#e07b24", "#7b4fd6", "#2b8cd6", "#c2417a", "#8a6d1d"]
+const COLOR_PALMA = "#1e8a4c"
+
+/** Cultivos genéricos ("Frutales", "Hortalizas"…): se separan por variedad para ver cada uno aparte. */
+const CULTIVO_GENERICO = /frutal|hortaliz|forraj|pasto|otro/i
+
+/** Nombre con el que se agrupa un lote sembrado: "Palma de Aceite" o "Frutales · Mango". */
+function cultivoDe(l: { tipoCultivo: string | null; variedad: string | null }) {
+    const tipo = l.tipoCultivo || "Sin cultivo"
+    return CULTIVO_GENERICO.test(tipo) && l.variedad ? `${tipo} · ${l.variedad}` : tipo
+}
+
 async function cargar(id: string) {
     return db.finca.findUnique({
         where: { id },
@@ -79,34 +92,59 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
     const areaLotes = lotes.reduce((s, l) => s + l.area, 0)
     const sembrados = lotes.filter(l => l.finalidad === "SIEMBRA")
     const plantasSembradas = sembrados.reduce((s, l) => s + (l.numeroPlantas ?? 0), 0)
-    const areaSembrada = sembrados.reduce((s, l) => s + l.area, 0)
     const plantasVivero = lotes.reduce((s, l) => s + l.plantasVivero, 0)
-    const densidadMedia = plantasSembradas && areaSembrada ? plantasSembradas / sembrados.filter(l => l.numeroPlantas).reduce((s, l) => s + l.area, 0) : null
+
+    // ── Siembra por cultivo: palma y mango (u otros) se ven por aparte ──
+    const cultivos = [...new Set(sembrados.map(cultivoDe))]
+        .map(nombre => {
+            const ls = sembrados.filter(l => cultivoDe(l) === nombre)
+            const plantas = ls.reduce((s, l) => s + (l.numeroPlantas ?? 0), 0)
+            const areaConPlantas = ls.filter(l => l.numeroPlantas).reduce((s, l) => s + l.area, 0)
+            return {
+                nombre, lotes: ls, area: ls.reduce((s, l) => s + l.area, 0), plantas,
+                densidad: plantas && areaConPlantas ? plantas / areaConPlantas : null,
+                materiales: [...new Set(ls.filter(l => l.variedad).map(l => describirMaterial(l, { conCasa: false })))],
+            }
+        })
+        .sort((a, b) => b.area - a.area)
+        .map((c, i) => ({ ...c, color: /palma/i.test(c.nombre) ? COLOR_PALMA : COLORES_CULTIVO[i % COLORES_CULTIVO.length] }))
+    const colorCultivo = (l: { tipoCultivo: string | null; variedad: string | null }) => cultivos.find(c => c.nombre === cultivoDe(l))?.color ?? COLOR_FINALIDAD.SIEMBRA
+    const colorLote = (l: (typeof lotes)[number]) => (l.finalidad === "SIEMBRA" ? colorCultivo(l) : COLOR_FINALIDAD[l.finalidad])
 
     // ── Composición del área por finalidad ──
     const porFinalidad = (Object.keys(COLOR_FINALIDAD) as Finalidad[])
         .map(f => ({ f, ha: lotes.filter(l => l.finalidad === f).reduce((s, l) => s + l.area, 0), n: lotes.filter(l => l.finalidad === f).length }))
         .filter(x => x.n)
+    const segmentos = [
+        ...cultivos.map(c => ({ clave: `c-${c.nombre}`, nombre: `Siembra · ${c.nombre}`, color: c.color, ha: c.area, n: c.lotes.length })),
+        ...porFinalidad.filter(x => x.f !== "SIEMBRA").map(x => ({ clave: x.f, nombre: NOMBRE_FINALIDAD[x.f], color: COLOR_FINALIDAD[x.f], ha: x.ha, n: x.n })),
+    ]
     const sinAsignar = Math.max(areaFinca - areaLotes, 0)
     const baseComp = Math.max(areaFinca, areaLotes) || 1
 
     // ── Inventario por material (siembra + vivero) ──
-    type Inv = { cultivo: string; especie: string | null; material: string; casa: string | null; campo: number; previvero: number; vivero: number; lista: number }
+    // `grupo`: el cultivo con el mismo nombre que en las tarjetas ("Palma de Aceite", "Frutales · Mango")
+    type Inv = { grupo: string; cultivo: string; especie: string | null; material: string; casa: string | null; campo: number; previvero: number; vivero: number; lista: number }
     const inv = new Map<string, Inv>()
-    const acumular = (cultivo: string, especie: string | null, material: string, casa: string | null, campo: keyof Pick<Inv, "campo" | "previvero" | "vivero" | "lista">, n: number) => {
+    const acumular = (grupo: string, cultivo: string, especie: string | null, material: string, casa: string | null, campo: keyof Pick<Inv, "campo" | "previvero" | "vivero" | "lista">, n: number) => {
         const k = [cultivo, especie, material, casa].join("|")
-        const e = inv.get(k) ?? { cultivo, especie, material, casa, campo: 0, previvero: 0, vivero: 0, lista: 0 }
+        const e = inv.get(k) ?? { grupo, cultivo, especie, material, casa, campo: 0, previvero: 0, vivero: 0, lista: 0 }
         e[campo] += n
         inv.set(k, e)
     }
     for (const l of sembrados) {
-        if (l.numeroPlantas) acumular(l.tipoCultivo ?? "—", l.especie, l.variedad ? describirMaterial(l, { conCasa: false }) : "Sin variedad", l.casaGenetica, "campo", l.numeroPlantas)
+        if (l.numeroPlantas) acumular(cultivoDe(l), l.tipoCultivo ?? "—", l.especie, l.variedad ? describirMaterial(l, { conCasa: false }) : "Sin variedad", l.casaGenetica, "campo", l.numeroPlantas)
     }
     for (const l of lotes) for (const m of l.materialesVivero) {
-        acumular(m.tipoCultivo, m.especie, m.variedad ? describirMaterial({ variedad: m.variedad, opcionesGeneticas: m.opcionesGeneticas }, { conCasa: false }) : "Sin variedad", m.casaGenetica,
+        acumular(cultivoDe(m), m.tipoCultivo, m.especie, m.variedad ? describirMaterial({ variedad: m.variedad, opcionesGeneticas: m.opcionesGeneticas }, { conCasa: false }) : "Sin variedad", m.casaGenetica,
             m.etapa === "PREVIVERO" ? "previvero" : m.etapa === "VIVERO" ? "vivero" : "lista", m.cantidad)
     }
-    const inventario = [...inv.values()].sort((a, b) => (b.campo + b.previvero + b.vivero + b.lista) - (a.campo + a.previvero + a.vivero + a.lista))
+    const totalInv = (m: Inv) => m.campo + m.previvero + m.vivero + m.lista
+    // Agrupado por cultivo (el de más plantas primero) y, dentro, por material
+    const gruposInv = [...new Set([...inv.values()].map(m => m.grupo))]
+        .map(nombre => ({ nombre, items: [...inv.values()].filter(m => m.grupo === nombre).sort((a, b) => totalInv(b) - totalInv(a)) }))
+        .sort((a, b) => b.items.reduce((s, m) => s + totalInv(m), 0) - a.items.reduce((s, m) => s + totalInv(m), 0))
+    const inventario = gruposInv.flatMap(g => g.items)
 
     // ── Tareas ──
     const activas = finca.tareas.filter(t => t.estado === "PROGRAMADA" || t.estado === "EN_PROCESO")
@@ -174,8 +212,14 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                     <div className="inf-kpi"><div className="inf-kpi-l">Área registrada</div><div className="inf-kpi-v">{formatHa(finca.areaTotalHa)}</div><div className="inf-kpi-h">Según escritura</div></div>
                     <div className="inf-kpi"><div className="inf-kpi-l">Área medida</div><div className="inf-kpi-v">{finca.areaMedidaHa != null ? formatHa(finca.areaMedidaHa) : "—"}</div><div className="inf-kpi-h">{finca.perimetroM ? `Perímetro ${formatMeters(finca.perimetroM)}` : "Sin lindero"}</div></div>
                     <div className="inf-kpi"><div className="inf-kpi-l">Lotes</div><div className="inf-kpi-v">{lotes.length}</div><div className="inf-kpi-h">{formatHa(areaLotes)} · {Math.round((areaLotes / (areaFinca || 1)) * 100)} % de la finca</div></div>
-                    <div className="inf-kpi"><div className="inf-kpi-l">Área sembrada</div><div className="inf-kpi-v">{formatHa(areaSembrada)}</div><div className="inf-kpi-h">{sembrados.length} lote(s) de siembra</div></div>
-                    <div className="inf-kpi dorado"><div className="inf-kpi-l">Plantas en campo</div><div className="inf-kpi-v">{formatEntero(plantasSembradas)}</div><div className="inf-kpi-h">{densidadMedia ? `${Math.round(densidadMedia)} plantas/ha promedio` : "Sin densidad registrada"}</div></div>
+                    {cultivos.map(c => (
+                        <div key={c.nombre} className="inf-kpi" style={{ borderTopColor: c.color }}>
+                            <div className="inf-kpi-l">{c.nombre}</div>
+                            <div className="inf-kpi-v">{formatHa(c.area)}</div>
+                            <div className="inf-kpi-h">{c.lotes.length} lote(s) · {formatEntero(c.plantas)} plantas{c.densidad ? ` · ${Math.round(c.densidad)} pl/ha` : ""}</div>
+                        </div>
+                    ))}
+                    {cultivos.length === 0 && <div className="inf-kpi"><div className="inf-kpi-l">Área sembrada</div><div className="inf-kpi-v">{formatHa(0)}</div><div className="inf-kpi-h">Sin lotes de siembra</div></div>}
                     <div className="inf-kpi dorado"><div className="inf-kpi-l">Plantas en vivero</div><div className="inf-kpi-v">{formatEntero(plantasVivero)}</div><div className="inf-kpi-h">{lotes.filter(l => l.finalidad === "VIVERO").length} vivero(s)</div></div>
                     <div className="inf-kpi"><div className="inf-kpi-l">Tareas activas</div><div className="inf-kpi-v">{activas.length}</div><div className="inf-kpi-h">{atrasadas.length ? `${atrasadas.length} atrasada(s)` : "Al día"}</div></div>
                     <div className="inf-kpi"><div className="inf-kpi-l">Área sin asignar</div><div className="inf-kpi-v">{formatHa(sinAsignar)}</div><div className="inf-kpi-h">No pertenece a ningún lote</div></div>
@@ -191,7 +235,7 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                                     <image href={mapa.urlSatelite} x="0" y="0" width={mapa.ancho} height={mapa.alto} preserveAspectRatio="none" />
                                     <rect width={mapa.ancho} height={mapa.alto} fill="rgb(0 0 0 / 0.12)" />
                                     {lotes.filter(l => l.geom).map(l => (
-                                        <path key={l.id} d={pathSVG(l.geom as BoundaryGeometry, mapa.proyectar)} fill={COLOR_FINALIDAD[l.finalidad]} fillOpacity="0.45"
+                                        <path key={l.id} d={pathSVG(l.geom as BoundaryGeometry, mapa.proyectar)} fill={colorLote(l)} fillOpacity="0.45"
                                             stroke="#fff" strokeWidth="2.5" fillRule="evenodd" />
                                     ))}
                                     {fincaGeom && (
@@ -224,7 +268,7 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                             </div>
                             <div className="inf-leyenda">
                                 <span><i style={{ background: "transparent", border: "2px dashed #e0b32a" }} />Lindero de la finca</span>
-                                {porFinalidad.map(x => <span key={x.f}><i style={{ background: COLOR_FINALIDAD[x.f] }} />{NOMBRE_FINALIDAD[x.f]}</span>)}
+                                {segmentos.map(x => <span key={x.clave}><i style={{ background: x.color }} />{x.nombre}</span>)}
                                 <span style={{ marginLeft: "auto" }}>Imagen satelital © Esri, Maxar, Earthstar Geographics</span>
                             </div>
                         </>
@@ -237,12 +281,12 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                 <section className="inf-sec">
                     <h2><span className="num">2</span> Composición del área</h2>
                     <div className="inf-barra" aria-hidden>
-                        {porFinalidad.map(x => <span key={x.f} style={{ width: `${(x.ha / baseComp) * 100}%`, background: COLOR_FINALIDAD[x.f] }} />)}
+                        {segmentos.map(x => <span key={x.clave} style={{ width: `${(x.ha / baseComp) * 100}%`, background: x.color }} />)}
                         {sinAsignar > 0 && <span style={{ width: `${(sinAsignar / baseComp) * 100}%`, background: "#e5e9e7" }} />}
                     </div>
                     <div className="inf-comp">
-                        {porFinalidad.map(x => (
-                            <div key={x.f}><span><span className="inf-punto" style={{ background: COLOR_FINALIDAD[x.f] }} />{NOMBRE_FINALIDAD[x.f]} ({x.n})</span><b>{formatHa(x.ha)} · {Math.round((x.ha / baseComp) * 100)} %</b></div>
+                        {segmentos.map(x => (
+                            <div key={x.clave}><span><span className="inf-punto" style={{ background: x.color }} />{x.nombre} ({x.n})</span><b>{formatHa(x.ha)} · {Math.round((x.ha / baseComp) * 100)} %</b></div>
                         ))}
                         <div><span><span className="inf-punto" style={{ background: "#e5e9e7" }} />Sin asignar</span><b>{formatHa(sinAsignar)} · {Math.round((sinAsignar / baseComp) * 100)} %</b></div>
                     </div>
@@ -259,12 +303,25 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                             </tr>
                         </thead>
                         <tbody>
-                            {lotes.map(l => {
+                            {[...cultivos.flatMap(c => [...c.lotes, c]), ...lotes.filter(l => l.finalidad !== "SIEMBRA")].map(fila => {
+                                if (!("id" in fila)) {
+                                    const c = fila
+                                    return (
+                                        <tr key={`sub-${c.nombre}`} className="inf-subtotal">
+                                            <td colSpan={3}><span className="inf-punto" style={{ background: c.color }} />Subtotal {c.nombre} ({c.lotes.length} lote{c.lotes.length === 1 ? "" : "s"})</td>
+                                            <td className="der">{formatHa(c.area)}</td>
+                                            <td className="der">{formatEntero(c.plantas)}</td>
+                                            <td className="der">{c.densidad ? Math.round(c.densidad) : "—"}</td>
+                                            <td colSpan={2} />
+                                        </tr>
+                                    )
+                                }
+                                const l = fila
                                 const uso = describirUso(l)
                                 return (
                                     <tr key={l.id}>
                                         <td><b>{l.codigo}</b><span className="sub">{l.nombre}</span></td>
-                                        <td><span className="inf-punto" style={{ background: COLOR_FINALIDAD[l.finalidad] }} />{uso.titulo}
+                                        <td><span className="inf-punto" style={{ background: colorLote(l) }} />{uso.titulo}
                                             {l.finalidad !== "SIEMBRA" && uso.detalle && <span className="sub">{uso.detalle}</span>}
                                             {l.finalidad === "SIEMBRA" && l.especie && <span className="sub"><i>{l.especie}</i></span>}</td>
                                         <td>{l.finalidad === "SIEMBRA" ? (l.variedad ? describirMaterial(l, { conCasa: false }) : "—") : l.finalidad === "VIVERO" ? `${l.materialesVivero.length} material(es)` : "—"}
@@ -299,7 +356,13 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                                 <tr><th>Material</th><th>Casa genética</th><th className="der">En campo</th><th className="der">Previvero</th><th className="der">Vivero</th><th className="der">Lista siembra</th><th className="der">Total</th></tr>
                             </thead>
                             <tbody>
-                                {inventario.map(m => (
+                                {gruposInv.flatMap(g => [...g.items, g]).map(fila => "items" in fila ? (gruposInv.length > 1 &&
+                                    <tr key={`sub-${fila.nombre}`} className="inf-subtotal">
+                                        <td colSpan={2}>Subtotal {fila.nombre}</td>
+                                        {(["campo", "previvero", "vivero", "lista"] as const).map(k => { const t = fila.items.reduce((s, m) => s + m[k], 0); return <td key={k} className="der">{t ? formatEntero(t) : "—"}</td> })}
+                                        <td className="der">{formatEntero(fila.items.reduce((s, m) => s + totalInv(m), 0))}</td>
+                                    </tr>
+                                ) : ((m: Inv) => (
                                     <tr key={[m.cultivo, m.especie, m.material, m.casa].join("|")}>
                                         <td><b>{m.material}</b><span className="sub">{m.cultivo}{m.especie ? ` · ${m.especie}` : ""}</span></td>
                                         <td>{m.casa || "—"}</td>
@@ -309,7 +372,7 @@ export default async function InformeFincaPage(props: { params: Promise<{ id: st
                                         <td className="der">{m.lista ? formatEntero(m.lista) : "—"}</td>
                                         <td className="der"><b>{formatEntero(m.campo + m.previvero + m.vivero + m.lista)}</b></td>
                                     </tr>
-                                ))}
+                                ))(fila))}
                             </tbody>
                             <tfoot>
                                 <tr>

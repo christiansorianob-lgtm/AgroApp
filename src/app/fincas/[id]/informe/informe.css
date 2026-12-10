@@ -159,3 +159,6 @@
 .inf-alertas li.ok { background: var(--verde-claro); border-left-color: var(--verde-2); }
 
 .inf-pie { margin-top: 18px; padding-top: 8px; border-top: 1px solid var(--linea); display: flex; justify-content: space-between; font-size: 7.5pt; color: var(--gris); }
+
+/* Subtotal por cultivo dentro de las tablas */
+.inf-tabla tr.inf-subtotal td { font-weight: 700; background: #f3f7f4 !important; border-top: 1px solid var(--linea); }
